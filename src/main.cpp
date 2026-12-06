@@ -12,25 +12,18 @@
 #include <fstream>
 #include <filesystem>
 #include <atomic>
+#include <mutex>
 #include <algorithm>
-#include <sstream>
-#include <map>
 
 using namespace geode::prelude;
 
 // =============================================================================
-// 1. CONSTANTES DE FISICA (valores reales del motor de Geometry Dash)
+// 1. CONSTANTES DE FISICA
 // =============================================================================
 namespace GDPhysics {
     constexpr float GRAVITY           = -0.958199f;
-    constexpr float JUMP_VELOCITY     = 11.180032f;
     constexpr float TERMINAL_VELOCITY = -15.6f;
     constexpr float BASE_SPEED_X      = 5.193f;
-    constexpr float SPEED_SLOW        = 4.186f;
-    constexpr float SPEED_NORMAL      = 5.193f;
-    constexpr float SPEED_FAST        = 6.457f;
-    constexpr float SPEED_FASTER      = 7.800f;
-    constexpr float SPEED_FASTEST     = 9.600f;
     constexpr double TARGET_FPS       = 60.0;
     constexpr double MS_PER_FRAME     = 1000.0 / TARGET_FPS;
 }
@@ -92,7 +85,7 @@ $on_mod(Loaded) {
 }
 
 // =============================================================================
-// 3. REGISTRO DE CLICKS + ESTADISTICAS
+// 3. REGISTRO DE CLICKS + ESTADISTICAS (Protegido con Mutex)
 // =============================================================================
 struct ClickEvent {
     int64_t frame;
@@ -103,6 +96,7 @@ struct ClickEvent {
 };
 
 static std::vector<ClickEvent> g_clickLog;
+static std::mutex              g_logMutex; // Protege el vector contra accesos concurrentes
 static std::atomic<bool>       g_injecting{false};
 
 struct RunStats {
@@ -114,7 +108,7 @@ struct RunStats {
 static RunStats g_stats;
 
 // =============================================================================
-// 4. SIMULACION DE FISICA REAL
+// 4. SIMULACION DE FISICA
 // =============================================================================
 struct SimPoint { CCPoint pos; float vy; bool valid; };
 
@@ -149,7 +143,7 @@ static std::vector<SimPoint> simulateTrajectory(PlayerObject* player, int frames
 }
 
 // =============================================================================
-// 5. HOOK handleButton: registra clicks (reales e inyectados)
+// 5. HOOK handleButton (Thread-safe)
 // =============================================================================
 class $modify(ClickRecorder, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
@@ -158,7 +152,13 @@ class $modify(ClickRecorder, GJBaseGameLayer) {
             double  tMs = pl->getCurrentTime() * 1000.0;
             int64_t fr  = static_cast<int64_t>(tMs / GDPhysics::MS_PER_FRAME);
             bool corrected = g_injecting.load();
-            g_clickLog.push_back({ fr, tMs, down, isPlayer1, corrected });
+            
+            // Bloqueo de mutex para evitar corrupción del vector
+            {
+                std::lock_guard<std::mutex> lock(g_logMutex);
+                g_clickLog.push_back({ fr, tMs, down, isPlayer1, corrected });
+            }
+            
             if (down) {
                 g_stats.totalClicks++;
                 if (corrected) g_stats.correctedClicks++;
@@ -169,12 +169,14 @@ class $modify(ClickRecorder, GJBaseGameLayer) {
 };
 
 // =============================================================================
-// 6. INTERCEPTOR DE INPUT con correccion de frame
+// 6. INTERCEPTOR DE INPUT CORREGIDO
 // =============================================================================
 class $modify(PerfectTimingAssist, CCTouchDispatcher) {
     void touches(CCSet* touches, CCEvent* event, unsigned int index) {
         auto pl = PlayLayer::get();
-        if (!pl || g_mode == CorrectionMode::Off) {
+        
+        // Fix: Verificar que el juego esté activo y no en pausa o muerte
+        if (!pl || g_mode == CorrectionMode::Off || !pl->m_player1 || pl->m_player1->m_isDead || pl->m_isPaused) {
             CCTouchDispatcher::touches(touches, event, index);
             return;
         }
@@ -185,17 +187,15 @@ class $modify(PerfectTimingAssist, CCTouchDispatcher) {
         bool    isTooEarly    = false;
 
         auto p1 = pl->m_player1;
-        if (p1 && p1->m_isOnGround) {
+        if (p1->m_isOnGround) {
             double timeToNextFrame = GDPhysics::MS_PER_FRAME -
                                      std::fmod(currentTimeMs, GDPhysics::MS_PER_FRAME);
             if (timeToNextFrame > threshold) isTooEarly = true;
         }
 
         if (isTooEarly) {
-            // >>> BLOQUEO DEL CLICK ORIGINAL <<<
-            log::debug("[PTA] Click bloqueado (frame {}).", currentFrame);
-
-            // >>> INYECCION DEL CLICK VIRTUAL CORREGIDO <<<
+            log::debug("[PTA] Input corregido (frame {}).", currentFrame);
+            
             double delayMs = (g_mode == CorrectionMode::FramePerfect)
                              ? GDPhysics::MS_PER_FRAME
                              : GDPhysics::MS_PER_FRAME * 1.5;
@@ -204,14 +204,19 @@ class $modify(PerfectTimingAssist, CCTouchDispatcher) {
                 Notification::create("Click corregido", NotificationIcon::Info, 0.5f)->show();
             }
 
-            async::spawn([pl, delayMs]() -> arc::Future<> {
+            // Fix CRÍTICO: Capturamos una referencia segura (Ref) para evitar crash si el nivel termina.
+            Ref<PlayLayer> safePl = pl;
+            
+            async::spawn([safePl, delayMs]() -> arc::Future<> {
                 co_await async::sleep(asp::Duration::fromMillis(static_cast<int64_t>(delayMs)));
-                if (!PlayLayer::get()) co_return;
+                
+                // Verificamos que el PlayLayer siga vivo y el jugador no esté muerto
+                if (!safePl || safePl->m_player1->m_isDead) co_return;
 
                 g_injecting = true;
-                pl->handleButton(true, 1, true);
+                safePl->handleButton(true, 1, true);
                 co_await async::sleep(asp::Duration::fromMillis(5));
-                pl->handleButton(false, 1, true);
+                safePl->handleButton(false, 1, true);
                 g_injecting = false;
             });
             return;
@@ -222,7 +227,7 @@ class $modify(PerfectTimingAssist, CCTouchDispatcher) {
 };
 
 // =============================================================================
-// 7. OVERLAY VISUAL
+// 7. OVERLAY VISUAL (Optimizado para evitar lag)
 // =============================================================================
 class $modify(PTAOverlay, PlayLayer) {
     CCDrawNode*    m_coachNode      = nullptr;
@@ -236,24 +241,19 @@ class $modify(PTAOverlay, PlayLayer) {
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
 
-        g_clickLog.clear();
+        {
+            std::lock_guard<std::mutex> lock(g_logMutex);
+            g_clickLog.clear();
+        }
         g_stats.totalClicks     = 0;
         g_stats.correctedClicks = 0;
         g_stats.totalAttempts++;
 
         CCSize win = CCDirector::get()->getWinSize();
 
-        m_coachNode = CCDrawNode::create();
-        m_coachNode->setZOrder(200);
-        this->addChild(m_coachNode);
-
-        m_trajectoryNode = CCDrawNode::create();
-        m_trajectoryNode->setZOrder(199);
-        this->addChild(m_trajectoryNode);
-
-        m_timelineNode = CCDrawNode::create();
-        m_timelineNode->setZOrder(200);
-        this->addChild(m_timelineNode);
+        m_coachNode = CCDrawNode::create(); m_coachNode->setZOrder(200); this->addChild(m_coachNode);
+        m_trajectoryNode = CCDrawNode::create(); m_trajectoryNode->setZOrder(199); this->addChild(m_trajectoryNode);
+        m_timelineNode = CCDrawNode::create(); m_timelineNode->setZOrder(200); this->addChild(m_timelineNode);
 
         if (g_showFrame) {
             m_frameLabel = CCLabelBMFont::create("Frame: 0", "chatFont.fnt");
@@ -293,14 +293,10 @@ class $modify(PTAOverlay, PlayLayer) {
         double  currentTimeMs = this->getCurrentTime() * 1000.0;
         int64_t currentFrame  = static_cast<int64_t>(currentTimeMs / GDPhysics::MS_PER_FRAME);
 
-        if (m_frameLabel) {
-            auto txt = fmt::format("Frame: {} | {:.0f}ms", currentFrame, currentTimeMs);
-            m_frameLabel->setString(txt.c_str());
-        }
-        if (m_statsLabel) {
-            auto txt = fmt::format("Correcciones: {} / {}", g_stats.correctedClicks, g_stats.totalClicks);
-            m_statsLabel->setString(txt.c_str());
-        }
+        // Actualizar textos solo si están activos para ahorrar CPU
+        if (m_frameLabel) m_frameLabel->setString(fmt::format("Frame: {} | {:.0f}ms", currentFrame, currentTimeMs).c_str());
+        if (m_statsLabel) m_statsLabel->setString(fmt::format("Correcciones: {} / {}", g_stats.correctedClicks, g_stats.totalClicks).c_str());
+        
         if (m_modeLabel) {
             const char* modeName = "Normal";
             switch (g_mode) {
@@ -310,8 +306,7 @@ class $modify(PTAOverlay, PlayLayer) {
                 case CorrectionMode::FramePerfect: modeName = "Frame Perfect"; break;
                 default:                            modeName = "Normal"; break;
             }
-            auto txt = fmt::format("[{}]", modeName);
-            m_modeLabel->setString(txt.c_str());
+            m_modeLabel->setString(fmt::format("[{}]", modeName).c_str());
         }
 
         if (g_showTrajectory && m_trajectoryNode) {
@@ -322,9 +317,7 @@ class $modify(PTAOverlay, PlayLayer) {
                 if (!pts[i].valid) continue;
                 float alpha = 0.5f * (1.0f - float(i) / float(pts.size()));
                 m_trajectoryNode->drawSegment(prev, pts[i].pos, 1.5f, ccc4f(0.0f, 1.0f, 1.0f, alpha));
-                if (i % 5 == 4) {
-                    m_trajectoryNode->drawDot(pts[i].pos, 2.5f, ccc4f(0.0f, 1.0f, 1.0f, alpha));
-                }
+                if (i % 5 == 4) m_trajectoryNode->drawDot(pts[i].pos, 2.5f, ccc4f(0.0f, 1.0f, 1.0f, alpha));
                 prev = pts[i].pos;
             }
         }
@@ -349,10 +342,7 @@ class $modify(PTAOverlay, PlayLayer) {
         if (g_showTimeline && m_timelineNode) {
             m_timelineNode->clear();
             CCSize win = CCDirector::get()->getWinSize();
-
-            float barY  = 40.0f;
-            float barX0 = 30.0f;
-            float barX1 = win.width - 30.0f;
+            float barY = 40.0f, barX0 = 30.0f, barX1 = win.width - 30.0f;
             float barLen = barX1 - barX0;
 
             const int64_t WINDOW = 300;
@@ -366,21 +356,24 @@ class $modify(PTAOverlay, PlayLayer) {
                 return barX0 + t * barLen;
             };
 
-            for (size_t i = 0; i < g_clickLog.size(); ++i) {
-                const auto& ev = g_clickLog[i];
+            // Copia segura del log para evitar crash si otro hilo lo modifica
+            std::vector<ClickEvent> localLog;
+            {
+                std::lock_guard<std::mutex> lock(g_logMutex);
+                localLog = g_clickLog;
+            }
+
+            for (size_t i = 0; i < localLog.size(); ++i) {
+                const auto& ev = localLog[i];
                 if (!ev.isDown || ev.frame < startFrame || ev.frame > endFrame) continue;
 
                 float x = frameToX(ev.frame);
                 int64_t endClickFrame = ev.frame + 2;
-                for (size_t j = i + 1; j < g_clickLog.size(); ++j) {
-                    if (!g_clickLog[j].isDown) { endClickFrame = g_clickLog[j].frame; break; }
+                for (size_t j = i + 1; j < localLog.size(); ++j) {
+                    if (!localLog[j].isDown) { endClickFrame = localLog[j].frame; break; }
                 }
-                float w = frameToX(endClickFrame) - x;
-                if (w < 2.0f) w = 2.0f;
-
-                ccColor4F col = ev.wasCorrected
-                    ? ccc4f(1.0f, 0.6f, 0.0f, 0.75f)
-                    : ccc4f(0.0f, 1.0f, 1.0f, 0.7f);
+                float w = std::max(2.0f, frameToX(endClickFrame) - x);
+                ccColor4F col = ev.wasCorrected ? ccc4f(1.0f, 0.6f, 0.0f, 0.75f) : ccc4f(0.0f, 1.0f, 1.0f, 0.7f);
 
                 m_timelineNode->drawSegment(ccp(x, barY + 10), ccp(x + w, barY + 10), 8.0f, col);
                 m_timelineNode->drawSegment(ccp(x, barY - 4),  ccp(x, barY + 22),      1.5f, ccc4f(1,1,1,0.9f));
@@ -406,6 +399,9 @@ class $modify(PTAOverlay, PlayLayer) {
         std::ofstream out(file);
         if (!out) { log::warn("[PTA] No se pudo crear el CSV"); return; }
 
+        // Bloqueo al exportar
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        
         out << "index,frame,time_ms,is_down,is_player1,was_corrected\n";
         for (size_t i = 0; i < g_clickLog.size(); ++i) {
             const auto& ev = g_clickLog[i];
@@ -414,7 +410,6 @@ class $modify(PTAOverlay, PlayLayer) {
                 << (ev.isPlayer1 ? 1 : 0) << ","
                 << (ev.wasCorrected ? 1 : 0) << "\n";
         }
-        out.close();
         log::info("[PTA] Clicks exportados a {}", file.string());
     }
 };
