@@ -1,0 +1,68 @@
+{
+    "geode": "3.5.0",
+    "id": "owenpro2016.perfect-timing-assist",
+    "name": "Perfect Timing Assist",
+    "version": "2.0.0",
+    "developer": "owenpro2016",
+    "description": "Asistencia de precision con fisica real de Geometry Dash, correccion de frame, coach visual, timeline y exportacion CSV.",
+    "settings": {
+        "correction-mode": {
+            "name": "Modo de Correccion",
+            "description": "Off: sin correccion. Lenient: corrige solo clicks muy anticipados. Normal: balance. Aggressive: corrige casi todo. FramePerfect: maxima precision.",
+            "type": "string",
+            "default": "normal",
+            "options": ["off", "lenient", "normal", "aggressive", "frame-perfect"]
+        },
+        "correction-sensitivity": {
+            "name": "Sensibilidad de Correccion (ms)",
+            "description": "Umbral base en milisegundos para considerar un click como anticipado.",
+            "type": "float",
+            "default": 50.0,
+            "min": 10.0,
+            "max": 150.0,
+            "control": { "slider": true }
+        },
+        "show-coach": {
+            "name": "Mostrar Coach de Click",
+            "description": "Circulo pulsante que indica cuando y donde dar click.",
+            "type": "bool",
+            "default": true
+        },
+        "show-trajectory": {
+            "name": "Mostrar Trayectoria Fisica",
+            "description": "Linea cian que simula la fisica real del jugador.",
+            "type": "bool",
+            "default": true
+        },
+        "show-timeline": {
+            "name": "Mostrar Timeline",
+            "description": "Barra inferior con todos los clicks registrados.",
+            "type": "bool",
+            "default": true
+        },
+        "show-stats": {
+            "name": "Mostrar Estadisticas",
+            "description": "Contador de correcciones e inputs en pantalla.",
+            "type": "bool",
+            "default": true
+        },
+        "show-frame": {
+            "name": "Mostrar Contador de Frame",
+            "description": "Numero de frame y tiempo exacto arriba de la pantalla.",
+            "type": "bool",
+            "default": true
+        },
+        "toast-corrections": {
+            "name": "Notificar Correcciones",
+            "description": "Muestra un toast cada vez que se aplica una correccion.",
+            "type": "bool",
+            "default": false
+        },
+        "export-clicks": {
+            "name": "Exportar Clicks a CSV",
+            "description": "Guarda clicks.csv con cada click (frame, tiempo, duracion, corregido).",
+            "type": "bool",
+            "default": true
+        }
+    }
+}
